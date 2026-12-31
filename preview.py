@@ -7,7 +7,7 @@ import subprocess
 import numpy as np
 
 from duck_music import audio_command
-from timeline_audio import assemble, render_timeline_music, stem_channels
+from timeline_audio import join_unedited_splits, render_timeline, stem_channels
 
 
 MIN_GRAPH_HZ = 20
@@ -61,8 +61,6 @@ def prepare_timeline_preview(clips, settings, work, progress):
     if folder.exists():
         shutil.rmtree(folder)
     folder.mkdir()
-    stems = assemble(clips, folder, lambda stage, fraction: progress(stage, fraction * .26))
-    ducked = folder / "ducked.wav"
     traces = []
 
     def observe_layer(layer):
@@ -70,17 +68,23 @@ def prepare_timeline_preview(clips, settings, work, progress):
         traces.append((layer, builder))
         return builder.record
 
-    render_timeline_music(clips, stems, folder, ducked, settings, observe_layer=observe_layer,
-                          progress=lambda stage, fraction: progress(stage, .26 + fraction * .56))
+    joined, aliases = join_unedited_splits(clips)
+    stems = render_timeline(joined, folder, lambda stage, fraction: progress(stage, fraction * .82),
+                            settings=settings, observe_layer=observe_layer)
     clip_cuts = {}
     for layer, builder in traces:
         if layer:
             cuts = np.concatenate(builder.cut_frames)
+            builder.cut_frames.clear()
             clip_cuts.update((clip.key, cuts) for clip in layer)
+    for key, original in aliases.items():
+        if original in clip_cuts:
+            clip_cuts[key] = clip_cuts[original]
     first = traces[0][1]
     trace = EQTrace(first.frequencies, first.interval, np.concatenate(first.dialogue_frames),
                     clip_cuts, settings.soften_db)
-    tracks = preview_tracks(stems["Music"], stems["Dialogue"], ducked, settings.soften_db,
+    first.dialogue_frames.clear()
+    tracks = preview_tracks(stems["Music"], stems["Dialogue"], stems["Ducked"], settings.soften_db,
                             stem_channels(clips, "Music"), stem_channels(clips, "Dialogue"),
                             folder, progress)
     return tracks, trace

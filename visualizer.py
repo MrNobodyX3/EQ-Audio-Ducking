@@ -42,21 +42,24 @@ class CutVisualizer(tk.Canvas):
         self.drawn_frame = None
         width, height = self.winfo_width(), self.winfo_height()
         left, right = 48, width - 16
-        self.top, self.bottom = 35, height - 50
+        self.top, self.bottom = 35, height - 46
         self.left, self.right = left, right
 
         def x(frequency):
             fraction = log10(frequency / MIN_GRAPH_HZ) / log10(MAX_GRAPH_HZ / MIN_GRAPH_HZ)
             return left + (right - left) * fraction
 
-        self.create_text(left, 16, text="GAIN (dB)", anchor="w", fill=MUTED)
-        for name, color, dashed, end in [
-            ("Dialogue target", BEAT, (4, 3), right),
-            ("Applied to music", ACCENT, (), right - 150),
+        compact = width < 490
+        self.create_text(12, 16, text="dB" if compact else "Gain (dB)", anchor="w", fill=MUTED)
+        end = right
+        for name, color, dashed in [
+            ("Dialogue" if compact else "Dialogue target", BEAT, (4, 3)),
+            ("Music" if compact else "Applied to music", ACCENT, ()),
         ]:
             label = self.create_text(end, 16, text=name, anchor="e", fill=TEXT)
             start = self.bbox(label)[0] - 7
             self.create_line(start - 18, 16, start, 16, fill=color, width=2, dash=dashed)
+            end = start - 36
 
         for cut in range(0, self.depth + 1, self.tick_step):
             y = self.y(cut)
@@ -66,9 +69,11 @@ class CutVisualizer(tk.Canvas):
 
         for frequency, label in [(20, "20"), (50, "50"), (100, "100"), (200, "200"), (500, "500"),
                                  (1000, "1k"), (2000, "2k"), (5000, "5k"), (10000, "10k"), (20000, "20k")]:
+            if compact and frequency in (50, 200, 2000, 10000):
+                continue
             pixel = x(frequency)
             self.create_line(pixel, self.top, pixel, self.bottom, fill=GRID)
-            self.create_text(pixel, self.bottom + 19, text=label, anchor="n", fill=MUTED)
+            self.create_text(pixel, self.bottom + 6, text=label, anchor="n", fill=MUTED)
         self.create_text((left + right) / 2, height - 4, text="Frequency (Hz)", anchor="s", fill=MUTED)
 
         if self.trace is not None and len(self.trace.frequencies) >= 2:
@@ -92,7 +97,7 @@ class CutVisualizer(tk.Canvas):
         self.draw()
 
     def draw(self):
-        if self.winfo_width() < 440 or self.winfo_height() < 145:
+        if self.winfo_width() < 300 or self.winfo_height() < 120:
             self.delete("all")
             self.x_positions = None
             return
@@ -147,5 +152,9 @@ class CutVisualizer(tk.Canvas):
             self.create_text(self.left - 7, self.y(inf), text="−∞", anchor="e",
                              fill=MUTED, tags="curve")
         if trace is None:
-            self.create_text(self.right - 4, self.bottom - 4, text=self.message, anchor="se",
-                             fill=TEXT, tags="curve")
+            label = self.create_text((self.left + self.right) / 2, (self.top + self.bottom) / 2,
+                                     text=self.message, fill=TEXT, tags="curve")
+            x1, y1, x2, y2 = self.bbox(label)
+            background = self.create_rectangle(x1 - 10, y1 - 5, x2 + 10, y2 + 5,
+                                               outline="", fill=PANEL, tags="curve")
+            self.tag_lower(background, label)

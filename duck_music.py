@@ -95,6 +95,12 @@ def frame_batch(samples, start, count, size, hop):
 
 def render_pcm(music, dialogue, rate, settings, raw_output, progress, *,
                observe_cuts=None, clip_baseline=None):
+    render_layers([(music, clip_baseline, observe_cuts, None)], dialogue, rate, settings,
+                  raw_output, progress)
+
+
+def render_layers(layers, dialogue, rate, settings, raw_output, progress):
+    """Analyze each dialogue batch once and mix the independently filtered layers."""
     size = 1 << max(4, round(math.log2(rate * 0.043)))
     hop = size // 4
     overlap = size - hop
@@ -109,11 +115,16 @@ def render_pcm(music, dialogue, rate, settings, raw_output, progress, *,
     release = np.float32(math.exp(-hop / (rate * settings.release_ms / 1000))
                          if settings.release_ms else 0)
     hold_frames = round(rate * settings.release_ms / (3000 * hop))
-    channels = music.shape[1]
-    hold = np.zeros((len(bin_scale), channels), dtype=np.int32)
-    envelope = np.zeros_like(hold, dtype=np.float32)
-    tail = np.zeros((overlap, channels), dtype=np.float32)
-    frame_count = (len(music) + overlap + hop - 1) // hop
+    length, channels = layers[0][0].shape
+    # A mono voice drives both sides identically, even for stereo music.
+    eq_channels = min(channels, dialogue.shape[1])
+    states = []
+    for music, baseline, observe, spans in layers:
+        hold = np.zeros((len(bin_scale), eq_channels), dtype=np.int32)
+        envelope = np.zeros_like(hold, dtype=np.float32)
+        tail = np.zeros((overlap, channels), dtype=np.float32)
+        states.append((music, baseline, observe, spans, hold, envelope, tail))
+    frame_count = (length + overlap + hop - 1) // hop
 
     with raw_output.open("wb") as output:
         for first in range(0, frame_count, 128):
@@ -126,51 +137,70 @@ def render_pcm(music, dialogue, rate, settings, raw_output, progress, *,
             if channels == 1 and dialogue.shape[1] > 1:
                 # A mono stem has one EQ curve, driven by the combined dialogue power.
                 amplitude = np.sqrt(np.mean(amplitude ** 2, axis=2, keepdims=True))
-            level = amplitude.astype(np.float32) * bin_scale[:, None] / DIALOGUE_REFERENCE
+            level = amplitude.astype(np.float32, copy=False) * bin_scale[:, None] / DIALOGUE_REFERENCE
             # Dialogue target in dB
             dialogue_target = (10 / math.log(10)) * np.log1p(level ** 2)
-            if channels == 2 and dialogue_target.shape[2] == 1:
-                dialogue_target = np.broadcast_to(dialogue_target, (*dialogue_target.shape[:2], 2))
-            baseline = settings.soften_db
-            if clip_baseline is not None:
-                # The clip envelope is already present in the PCM. Account for
-                # it in the target without applying that attenuation twice.
-                times = (center + hop * np.arange(len(dialogue_target))) * (1000 / rate)
-                baseline = baseline + clip_baseline(times)[:, None, None]
-            extra_targets = np.maximum(dialogue_target - baseline, 0) * settings.influence
+            left, right = max(0, start), min(length, start + count * hop)
+            mix = np.zeros((max(0, right - left), channels), dtype=np.float32)
+            for music, clip_baseline, observe_cuts, spans, hold, envelope, tail in states:
+                baseline = settings.soften_db
+                if clip_baseline is not None:
+                    # The clip envelope is already present in the PCM. Account for
+                    # it in the target without applying that attenuation twice.
+                    times = (center + hop * np.arange(len(dialogue_target))) * (1000 / rate)
+                    baseline = baseline + clip_baseline(times)[:, None, None]
+                extra_targets = dialogue_target - baseline
+                np.maximum(extra_targets, 0, out=extra_targets)
+                extra_targets *= settings.influence
 
-            cuts = np.empty_like(extra_targets[:count])
-            for index, target in enumerate(extra_targets[:count]):
-                # Independent hold and release for every bin and output channel.
-                rising = target >= envelope
-                coefficient = np.where(rising, np.float32(0), np.where(hold > 0, np.float32(1), release))
-                envelope = target + coefficient * (envelope - target)
-                hold = np.where(rising, hold_frames, np.maximum(hold - 1, 0))
-                cuts[index] = envelope
+                cuts = np.empty_like(extra_targets[:count])
+                for index, target in enumerate(extra_targets[:count]):
+                    # Independent hold and release for every bin and output channel.
+                    rising = target >= envelope
+                    coefficient = np.where(rising, np.float32(0), np.where(hold > 0, np.float32(1), release))
+                    envelope[:] = target + coefficient * (envelope - target)
+                    hold[:] = np.where(rising, hold_frames, np.maximum(hold - 1, 0))
+                    cuts[index] = envelope
 
-            # Lookahead envelope
-            for offset, weight in enumerate(attack_weights, start=1):
-                np.maximum(cuts, extra_targets[offset:offset + count] * weight, out=cuts)
+                # Lookahead envelope
+                for offset, weight in enumerate(attack_weights, start=1):
+                    np.maximum(cuts, extra_targets[offset:offset + count] * weight, out=cuts)
 
-            cuts += settings.soften_db
-            if observe_cuts is not None:
-                observe_cuts(rate, size, hop, center, dialogue_target[:count], cuts)
+                cuts += settings.soften_db
+                if observe_cuts is not None:
+                    shape = (count, len(bin_scale), channels)
+                    observe_cuts(rate, size, hop, center,
+                                 np.broadcast_to(dialogue_target[:count], shape),
+                                 np.broadcast_to(cuts, shape))
 
-            frames = frame_batch(music, start, count, size, hop)
-            spectrum = np.fft.rfft(frames * window[None, :, None], axis=1)
-            gain = 10 ** (-cuts / 20)
-            frames = np.fft.irfft(spectrum * gain, n=size, axis=1)
-            frames = frames.astype(np.float32) * synthesis[None, :, None]
-            block = np.zeros((count * hop + overlap, channels), dtype=np.float32)
-            block[:overlap] = tail
-            for offset in range(0, size, hop):
-                block[offset:offset + count * hop] += frames[:, offset:offset + hop].reshape(
-                    -1, channels
-                )
-            tail = block[count * hop:].copy()
-            block[max(0, -start):min(count * hop, len(music) - start)].astype(
-                "<f4", copy=False
-            ).tofile(output)
+                block = np.zeros((count * hop + overlap, channels), dtype=np.float32)
+                block[:overlap] = tail
+                # Even silent batches must advance the envelope and drain the synthesis tail.
+                if np.any(music[max(0, start):start + count * hop + overlap]):
+                    frames = frame_batch(music, start, count, size, hop)
+                    spectrum = np.fft.rfft(frames * window[None, :, None], axis=1)
+                    gain = 10 ** (-cuts / 20)
+                    spectrum *= gain
+                    frames = np.fft.irfft(spectrum, n=size, axis=1)
+                    frames = frames.astype(np.float32, copy=False) * synthesis[None, :, None]
+                    for offset in range(0, size, hop):
+                        block[offset:offset + count * hop] += frames[:, offset:offset + hop].reshape(
+                            -1, channels
+                        )
+                tail[:] = block[count * hop:]
+                samples = block[left - start:right - start]
+                if spans is None:
+                    mix += samples
+                else:
+                    # Exclude spectral leakage beyond clip edges before summing.
+                    while spans and spans[0][1] <= left:
+                        spans.popleft()
+                    for begin, end in spans:
+                        if begin >= right:
+                            break
+                        section = slice(max(0, begin - left), min(end, right) - left)
+                        mix[section] += samples[section]
+            mix.astype("<f4", copy=False).tofile(output)
             progress("Applying dynamic EQ…", min(0.94, 0.16 + 0.78 * (first + count) / frame_count))
 
 

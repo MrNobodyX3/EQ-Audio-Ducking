@@ -16,17 +16,17 @@ from timeline_audio import (
     volume_level,
 )
 
-BG = "#111827"
-PANEL = "#1a2334"
-SURFACE = "#26354b"
-BORDER = "#5b7190"
-TEXT = "#f4f7ff"
-MUTED = "#bdcce2"
-ACCENT = "#85f0d9"
+BG = "#101318"
+PANEL = "#191e26"
+SURFACE = "#252d39"
+BORDER = "#394555"
+TEXT = "#f1f5fa"
+MUTED = "#a7b5c7"
+ACCENT = "#58e1bf"
 BEAT = "#ffcf85"
-BLUE = "#a2dcff"
-LAVENDER = "#d8c3ff"
-GRID = "#394b64"
+BLUE = "#79caff"
+LAVENDER = "#c2a2ff"
+GRID = "#29323e"
 COLORS = {
     "Dialogue": ("#1d3b51", BLUE, "#6495b4"),
     "Music": ("#342b50", LAVENDER, "#9079b9"),
@@ -122,10 +122,11 @@ def upcoming_beats(clip, left, right):
 
 
 class Timeline(ttk.Frame):
-    def __init__(self, parent, select, edit, seek, scrub, add_clips):
+    def __init__(self, parent, select, edit, seek, scrub, add_clips, clip_action, can_paste):
         super().__init__(parent)
         self.select, self.edit, self.seek = select, edit, seek
         self.scrub = scrub
+        self.clip_action, self.can_paste = clip_action, can_paste
         self.clips = ()
         self.duration = 0
         self.fit_span = 12000
@@ -154,16 +155,17 @@ class Timeline(ttk.Frame):
         self.hit = []
         self.volume_hit = {}
         self.curve_icons = {}
-        self.clip_font = font.Font(family="TkDefaultFont", size=11, weight="bold")
-        self.lane_font = font.Font(family="TkDefaultFont", size=12, weight="bold")
-        self.small_font = font.Font(family="TkDefaultFont", size=10)
+        family = font.nametofont("TkDefaultFont").actual("family")
+        self.clip_font = font.Font(family=family, size=11, weight="bold")
+        self.lane_font = font.Font(family=family, size=12, weight="bold")
+        self.small_font = font.Font(family=family, size=10)
         self.canvas = tk.Canvas(self, background=BG, highlightthickness=0, takefocus=True,
                                 width=self.width, height=self.height)
         self.context_menu = tk.Menu(self.canvas, tearoff=False, background=PANEL, foreground=TEXT,
                                     activebackground=SURFACE, activeforeground=TEXT)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.add_buttons = {
-            lane: ttk.Button(self.canvas, text=f"+ Add {lane}…", style=f"{lane}Add.TButton",
+            lane: ttk.Button(self.canvas, text=f"+ {lane}…", style=f"{lane}Add.TButton",
                              command=lambda lane=lane: add_clips(lane))
             for lane in LANES
         }
@@ -429,7 +431,7 @@ class Timeline(ttk.Frame):
         for index, lane in enumerate(LANES):
             bottom = y + lane_heights[index]
             spans[lane] = (y, bottom)
-            c.create_rectangle(0, y, self.width, bottom, fill=BG if index == 0 else "#161f31",
+            c.create_rectangle(0, y, self.width, bottom, fill=BG if index == 0 else "#141820",
                                outline="")
             c.create_line(0, bottom, self.width, bottom, fill=BORDER)
             y = bottom
@@ -459,8 +461,18 @@ class Timeline(ttk.Frame):
                 top = origin + rows[clip.key] * row_height + 3
                 self.draw_clip(clip, top, top + row_height - 6)
             if not clips:
-                c.create_text(HEADER + 17, (y + bottom) / 2, anchor="w", fill=MUTED,
-                              font=self.small_font, text=f"Import one or more {lane.lower()} files")
+                hint = ("Add speech to guide the EQ" if lane == "Dialogue" else
+                        "Add music to duck under speech")
+                center = (y + bottom) / 2
+                x = (HEADER + self.width) / 2
+                label = c.create_text(x, center, fill=COLORS[lane][1], font=self.small_font,
+                                      text=hint)
+                left, top, right, base = c.bbox(label)
+                box = c.create_rectangle(left - 16, top - 8, right + 16, base + 8,
+                                         fill=BG, outline=BORDER, dash=(4, 3))
+                c.tag_lower(box, label)
+                c.addtag_withtag(lane, box)
+                c.addtag_withtag(lane, label)
             self.draw_lane_header(lane, len(clips), y, bottom)
         c.create_line(HEADER, RULER, HEADER, self.height, fill=BORDER)
         c.create_rectangle(0, 0, self.width, RULER, fill=SURFACE, outline="")
@@ -515,6 +527,10 @@ class Timeline(ttk.Frame):
             canvas.create_text(25, label_y + 16, text=count_label, anchor="w",
                                font=self.small_font, fill=MUTED)
             button.place(x=10, y=round(center + 6), width=HEADER - 20, height=button_height)
+        elif visible_height >= button_height + 4:
+            button.place(x=10, y=round(center - button_height / 2), width=HEADER - 20,
+                         height=button_height)
+            return
         else:
             button.place_forget()
             if visible_height < 20:
@@ -613,7 +629,8 @@ class Timeline(ttk.Frame):
                 fade_left, fade_right = max(left, fade_left), min(right, fade_right)
                 if fade_right > fade_left:
                     xs = np.linspace(fade_left, fade_right, 24)
-                    shape = fade_shape((xs - edge) * direction / (length * self.scale), curve)
+                    skip, total = clip.fade_domain(mode == "fade_in")
+                    shape = fade_shape(((xs - edge) * direction / self.scale + skip) / total, curve)
                     path = list(zip(xs, floor_y - height * shape))
                     c.create_line(path, fill=BEAT, width=2, dash=(4, 2))
             if left + 3 <= handle <= right - 3:
@@ -681,11 +698,18 @@ class Timeline(ttk.Frame):
                     return clip, "move"
         return None, None
 
+    def import_target(self):
+        tags = self.canvas.gettags("current")
+        return next((lane for lane in LANES if lane in tags), None)
+
     def hover(self, event):
         if not self.enabled or self.drag or self.pan_origin is not None:
             return
         if event.x >= HEADER and event.y < RULER:
             self.canvas.configure(cursor="sb_h_double_arrow")
+            return
+        if self.import_target():
+            self.canvas.configure(cursor="hand2")
             return
         _, mode = self.target(event.x, event.y)
         if isinstance(mode, tuple):
@@ -697,6 +721,10 @@ class Timeline(ttk.Frame):
 
     def press(self, event, *, volume_modifier=False):
         if not self.enabled or self.pan_origin is not None:
+            return
+        lane = self.import_target()
+        if lane:
+            self.add_buttons[lane].invoke()
             return
         self.refresh_hit_targets()
         self.canvas.focus_set()
@@ -780,17 +808,34 @@ class Timeline(ttk.Frame):
             return "break"
         self.refresh_hit_targets()
         clip, mode = self.target(event.x, event.y)
-        if clip is None:
+        if clip is None and (not self.can_paste() or event.x < HEADER):
             return "break"
-        self.select(clip.key)
+        self.canvas.focus_set()
         menu = self.context_menu
         menu.delete(0, "end")
+        at = max(0, self.time(event.x))
+        shortcut = "⌘" if self.aqua else "Ctrl+"
+        if clip is not None:
+            self.select(clip.key)
+            menu.add_command(label="Split Here", command=lambda: self.clip_action("split", at),
+                             state="normal" if clip.start < at < clip.end else "disabled")
+            for action, label, key in (("split", "Split at Playhead", "B"),
+                                       ("duplicate", "Duplicate", "D"),
+                                       ("cut", "Cut", "X"), ("copy", "Copy", "C")):
+                menu.add_command(label=label, accelerator=shortcut + key,
+                                 command=lambda action=action: self.clip_action(action))
+        if self.can_paste():
+            menu.add_command(label="Paste Here", command=lambda: self.clip_action("paste", at))
+            menu.add_command(label="Paste at Playhead", accelerator=shortcut + "V",
+                             command=lambda: self.clip_action("paste"))
+        if clip is not None:
+            menu.add_separator()
         if mode in ("fade_in", "fade_out"):
             field = "in_curve" if mode == "fade_in" else "out_curve"
             for curve in FADE_CURVES:
                 menu.add_command(image=self.fade_icon(curve, mode, getattr(clip, field) == curve),
                                  command=lambda curve=curve: self.edit(replace(clip, **{field: curve})))
-        else:
+        elif clip is not None:
             if isinstance(mode, tuple):
                 index = mode[1]
                 menu.add_command(label="Remove Volume Point",
@@ -921,10 +966,10 @@ class Timeline(ttk.Frame):
             fade_in, fade_out = clip.fades
             if mode == "fade_in":
                 length = min(clip.length - fade_out, max(0, fade_in + delta))
-                self.pending = replace(clip, fade_in=length)
+                self.pending = replace(clip, fade_in=length, in_skip=None)
             else:
                 length = min(clip.length - fade_in, max(0, fade_out - delta))
-                self.pending = replace(clip, fade_out=length)
+                self.pending = replace(clip, fade_out=length, out_skip=None)
 
     def motion(self, event):
         if self.scrub_origin is not None:

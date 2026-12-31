@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font, messagebox, ttk
 
 from duck_music import MAX_TIMING_MS, Settings
 from project_file import load_project, save_project
@@ -19,7 +19,8 @@ from timeline import (
     Timeline, clock, parse_time,
 )
 from timeline_audio import (
-    Clip, clip_amplitude, duration_of, export_timeline, inspect_asset, level_text, stem_channels,
+    Clip, clip_amplitude, duration_of, export_timeline, inspect_asset, level_text,
+    source_versions, split_clip, stem_channels,
 )
 from updates import github_commits_behind
 from visualizer import CutVisualizer
@@ -38,18 +39,21 @@ def theme(root):
     root.configure(background=BG)
     style = ttk.Style(root)
     style.theme_use("clam")
+    family = font.nametofont("TkDefaultFont").actual("family")
+    mono = font.nametofont("TkFixedFont").actual("family")
     style.configure(".", background=BG, foreground=TEXT, bordercolor=BORDER,
                     lightcolor=BORDER, darkcolor=BORDER, troughcolor=BG,
                     selectbackground=ACCENT, selectforeground=BG, focuscolor=ACCENT)
-    style.configure("TButton", background=SURFACE, padding=(10, 5), relief="raised")
+    style.configure("TButton", background=SURFACE, padding=(9, 5), relief="flat", width=0, borderwidth=1)
     style.map("TButton", background=[("disabled", PANEL), ("pressed", PRESSED), ("active", HOVER)],
               bordercolor=[("focus", ACCENT)],
               foreground=[("disabled", DISABLED_TEXT)])
-    style.configure("Primary.TButton", background=ACCENT, foreground=BG, font=("TkDefaultFont", 11, "bold"))
+    style.configure("Primary.TButton", background=ACCENT, foreground=BG, font=(family, 10, "bold"))
     style.map("Primary.TButton", background=[("disabled", SURFACE), ("pressed", "#6bd0bb"),
                                              ("active", "#a5f7e6")],
               foreground=[("disabled", DISABLED_TEXT)])
-    style.configure("Transport.TButton", background="#225654", padding=(11, 5))
+    style.configure("Zoom.TButton", padding=(6, 5))
+    style.configure("Transport.TButton", background="#18463f", foreground=ACCENT, font=(family, 10, "bold"))
     for lane, accent, background in (("Dialogue", BLUE, "#29445b"), ("Music", LAVENDER, "#45385c")):
         name = f"{lane}Add.TButton"
         style.configure(name, foreground=accent, background=background, padding=(6, 4))
@@ -57,8 +61,8 @@ def theme(root):
                   bordercolor=[("focus", accent)])
     for variant in ("Toggle.TCheckbutton", "Mode.TRadiobutton"):
         style.layout(variant, style.layout("TButton"))
-        style.configure(variant, background=SURFACE, padding=(9, 5), relief="raised",
-                        font=("TkDefaultFont", 11, "bold"))
+        style.configure(variant, background=SURFACE, padding=(8, 5), relief="flat", borderwidth=1,
+                        font=(family, 10, "bold"))
         style.map(variant, background=[("disabled", PANEL), ("selected", "active", "#a5f7e6"),
                                        ("selected", ACCENT), ("active", HOVER)],
                   bordercolor=[("focus", TEXT)],
@@ -66,8 +70,8 @@ def theme(root):
     style.configure("TEntry", fieldbackground=SURFACE, insertcolor=TEXT, padding=(5, 4))
     style.map("TEntry", fieldbackground=[("disabled", PANEL)], bordercolor=[("focus", ACCENT)],
               foreground=[("disabled", DISABLED_TEXT)])
-    style.configure("TScrollbar", width=15, background=BORDER, arrowcolor=BG,
-                    borderwidth=0, arrowsize=13)
+    style.configure("TScrollbar", width=11, background=BORDER, troughcolor=PANEL, arrowcolor=BG,
+                    borderwidth=0, arrowsize=11)
     style.map("TScrollbar", background=[("active", "#91a9c8")])
     style.configure("Horizontal.TProgressbar", background=ACCENT, thickness=3)
     style.configure("Playback.Horizontal.TScale", background=ACCENT, troughcolor="#28504e",
@@ -75,15 +79,15 @@ def theme(root):
                     lightcolor=ACCENT, darkcolor=BG)
     style.map("Playback.Horizontal.TScale", background=[("active", TEXT)],
               bordercolor=[("focus", TEXT)])
-    style.configure("Title.TLabel", font=("TkDefaultFont", 23, "bold"))
-    style.configure("Heading.TLabel", font=("TkDefaultFont", 13, "bold"))
+    style.configure("Title.TLabel", font=(family, 16, "bold"))
+    style.configure("Heading.TLabel", font=(family, 12, "bold"))
     style.configure("Muted.TLabel", foreground=MUTED)
-    style.configure("Time.TLabel", foreground=ACCENT, font=("TkFixedFont", 12))
+    style.configure("Time.TLabel", foreground=ACCENT, font=(mono, 11))
     style.configure("Inspector.TFrame", background=PANEL)
-    style.configure("Inspector.TLabel", background=PANEL)
+    style.configure("Inspector.TLabel", background=PANEL, font=(family, 10, "bold"))
     style.configure("InspectorMuted.TLabel", background=PANEL, foreground=MUTED)
     style.configure("EQ.TFrame", background=PANEL, bordercolor=BORDER, relief="solid", borderwidth=1)
-    style.configure("EQHeading.TLabel", background=PANEL, font=("TkDefaultFont", 14, "bold"))
+    style.configure("EQHeading.TLabel", background=PANEL, font=(family, 12, "bold"))
     style.configure("EQ.TLabel", background=PANEL)
 
 
@@ -105,11 +109,12 @@ class MusicDucking:
         self.events = Queue()
         self.task = self.output = None
         self.work = TemporaryDirectory(prefix="music-ducking-preview-")
-        self.preview_request = self.preview_trace = None
+        self.preview_request = self.preview_trace = self.preview_versions = None
         self.tracks = {}
         self.clips = ()
         self.active = None
         self.next_key = 0
+        self.clipboard = None
         self.project_path = None
         self.project_dirty = False
         self.undo_stack = []
@@ -141,18 +146,17 @@ class MusicDucking:
         self.clip_controls = []
 
         root.title(APP_NAME)
-        root.minsize(925, 700)
         root.geometry(f"{min(1210, root.winfo_screenwidth() - 70)}x"
                       f"{min(795, root.winfo_screenheight() - 100)}")
         root.protocol("WM_DELETE_WINDOW", self.close)
-        shell = ttk.Frame(root, padding=(22, 15, 22, 11))
+        shell = ttk.Frame(root, padding=(18, 12, 18, 10))
         shell.pack(fill="both", expand=True)
         shell.columnconfigure(0, weight=1)
-        shell.rowconfigure(2, weight=1, minsize=205)
+        shell.rowconfigure(2, weight=1, minsize=174)
         self.build_header(shell)
         self.build_transport(shell)
         self.timeline = Timeline(shell, self.select_clip, self.edit_clip, self.seek, self.scrub,
-                                 self.choose)
+                                 self.choose, self.clip_action, lambda: self.clipboard is not None)
         self.timeline.grid(row=2, column=0, sticky="nsew")
         self.editor_controls.extend(self.timeline.add_buttons.values())
         self.build_inspector(shell)
@@ -161,7 +165,8 @@ class MusicDucking:
         footer = ttk.Frame(shell)
         footer.grid(row=5, column=0, sticky="ew", pady=(7, 0))
         footer.columnconfigure(0, weight=1)
-        ttk.Label(footer, textvariable=self.status, style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(footer, textvariable=self.status, style="Muted.TLabel").grid(row=0, column=0, sticky="ew")
+        self.update_button = ttk.Button(footer, text="Update available…", style="Transport.TButton")
         self.reveal_button = ttk.Button(footer, text="Show Export", command=self.reveal)
         self.reveal_button.grid(row=0, column=1, padx=(10, 0))
         self.reveal_button.grid_remove()
@@ -173,7 +178,11 @@ class MusicDucking:
                                   ("<BackSpace>", self.key_remove), ("<Control-z>", self.undo),
                                   ("<Control-Shift-Z>", self.redo), ("<Control-y>", self.redo)):
             root.bind(sequence, handler)
-        if root.tk.call("tk", "windowingsystem") == "aqua":
+        modifier = "Command" if self.timeline.aqua else "Control"
+        for key, action in (("d", "duplicate"), ("b", "split"), ("x", "cut"),
+                            ("c", "copy"), ("v", "paste")):
+            root.bind(f"<{modifier}-{key}>", lambda event, action=action: self.clip_shortcut(action))
+        if self.timeline.aqua:
             root.bind("<Command-z>", self.undo)
             root.bind("<Command-Shift-Z>", self.redo)
             root.bind("<Command-s>", self.save_project_shortcut)
@@ -183,26 +192,34 @@ class MusicDucking:
             root.bind("<Control-o>", self.open_project_shortcut)
         self.update_project_title()
         self.update_controls()
+        root.update_idletasks()
+        # Keep transport and project actions reachable with larger system fonts.
+        root.minsize(max(925, shell.winfo_reqwidth() + 12), 700)
         root.after(42, self.tick)
         self.check_github_updates()
 
     def build_header(self, shell):
         title = ttk.Frame(shell)
-        title.grid(row=0, column=0, sticky="ew", pady=(0, 13))
+        title.grid(row=0, column=0, sticky="ew", pady=(0, 11))
         title.columnconfigure(0, weight=1)
         heading = ttk.Frame(title)
         heading.grid(row=0, column=0, sticky="w")
-        ttk.Label(heading, text=APP_NAME, style="Title.TLabel").pack(side="left")
+        mark = tk.Canvas(heading, width=38, height=38, bg=BG, highlightthickness=0)
+        mark.pack(side="left", padx=(0, 9))
+        for x, height in enumerate((5, 11, 17, 8, 13, 6)):
+            mark.create_line(4 + x * 6, 19 - height, 4 + x * 6, 19 + height,
+                             fill=ACCENT, width=3, capstyle="round")
+        identity = ttk.Frame(heading)
+        identity.pack(side="left")
+        ttk.Label(identity, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
+        self.project_label = ttk.Label(identity, style="Muted.TLabel", width=30)
+        self.project_label.pack(anchor="w")
         files = ttk.Frame(heading)
         files.pack(side="left", padx=(14, 0))
-        self.open_project_button = ttk.Button(files, text="Open Project…", command=self.open_project)
+        self.open_project_button = ttk.Button(files, text="Open…", command=self.open_project)
         self.open_project_button.pack(side="left", padx=(0, 5))
-        self.save_project_button = ttk.Button(files, text="Save Project", command=self.save_project)
+        self.save_project_button = ttk.Button(files, text="Save", command=self.save_project)
         self.save_project_button.pack(side="left")
-        self.update_button = ttk.Button(heading, text="GitHub update available…",
-                                        style="Transport.TButton")
-        ttk.Label(title, text="Arrange your audio and shape the music around the dialogue.",
-                  style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 0))
         self.export_button = ttk.Button(title, text="Export Music WAV…", style="Primary.TButton",
                                         command=lambda: self.export("Music"))
         self.export_button.grid(row=0, column=2, rowspan=2, padx=(6, 0))
@@ -224,7 +241,7 @@ class MusicDucking:
                 return
             if count:
                 self.update_button.configure(command=lambda: self.show_update_instructions(count))
-                self.update_button.pack(side="left", padx=(12, 0))
+                self.update_button.grid(row=0, column=2, padx=(8, 0))
 
         Thread(target=check, daemon=True).start()
         self.root.after(250, show_result)
@@ -241,7 +258,7 @@ class MusicDucking:
     def build_transport(self, shell):
         bar = ttk.Frame(shell)
         bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-        self.play_button = ttk.Button(bar, text="Play", width=7, style="Transport.TButton",
+        self.play_button = ttk.Button(bar, text="Play", width=6, style="Transport.TButton",
                                       command=self.toggle_play)
         self.play_button.pack(side="left")
         home = ttk.Button(bar, text="To Start", command=lambda: self.seek(0))
@@ -249,8 +266,8 @@ class MusicDucking:
         self.editor_controls.append(home)
         ttk.Label(bar, textvariable=self.time_label, style="Time.TLabel").pack(side="left")
         for title, factor in (("Fit", None), ("+", 1.6), ("−", 1 / 1.6)):
-            ttk.Button(bar, text=title, width=3, command=lambda factor=factor: self.timeline.change_zoom(
-                factor)).pack(side="right", padx=(4, 0))
+            ttk.Button(bar, text=title, width=3, style="Zoom.TButton",
+                       command=lambda factor=factor: self.timeline.change_zoom(factor)).pack(side="right", padx=(4, 0))
         for title, variable in (("Beat Snap", self.beats), ("Snap", self.snap)):
             toggle = labeled_toggle(
                 bar, title, variable, lambda variable=variable: self.update_snapping(variable)
@@ -265,10 +282,9 @@ class MusicDucking:
         row = ttk.Frame(shell, style="Inspector.TFrame", padding=(11, 7))
         row.grid(row=3, column=0, sticky="ew", pady=(5, 10))
         row.columnconfigure(0, weight=1)
-        ttk.Label(row, textvariable=self.clip_label, style="Inspector.TLabel",
-                  font=("TkDefaultFont", 11, "bold")).grid(row=0, column=0, sticky="w")
+        ttk.Label(row, textvariable=self.clip_label, style="Inspector.TLabel").grid(row=0, column=0, sticky="ew")
         ttk.Label(row, textvariable=self.clip_detail, style="InspectorMuted.TLabel").grid(
-            row=1, column=0, sticky="w")
+            row=1, column=0, sticky="ew")
         for column, (title, variable) in enumerate(zip(("Start", "Source in", "Source out"),
                                                        self.inspector_values), 1):
             ttk.Label(row, text=title, style="InspectorMuted.TLabel").grid(
@@ -278,51 +294,55 @@ class MusicDucking:
             entry.bind("<Return>", self.apply_timing)
             entry.bind("<Escape>", lambda _event: self.select_clip(self.active))
             self.clip_controls.append(entry)
-        for column, (title, handler) in enumerate((("Apply Timing", self.apply_timing),
-                                                    ("Remove", self.remove)), 4):
+        for column, (title, handler) in enumerate((
+            ("Apply", self.apply_timing), ("Split", lambda: self.clip_action("split")),
+            ("Duplicate", lambda: self.clip_action("duplicate")), ("Remove", self.remove),
+        ), 4):
             button = ttk.Button(row, text=title, command=handler)
-            button.grid(row=0, column=column, rowspan=2, padx=(7, 0))
+            button.grid(row=0, column=column, rowspan=2, padx=(6, 0))
             self.clip_controls.append(button)
 
     def build_eq(self, shell):
         lower = ttk.Frame(shell)
         lower.grid(row=4, column=0, sticky="ew")
-        lower.columnconfigure(0, weight=3)
-        lower.columnconfigure(1, weight=2)
+        lower.columnconfigure(0, weight=10, uniform="panels")
+        lower.columnconfigure(1, weight=11, uniform="panels")
         controls = ttk.Frame(lower, padding=(14, 9), style="EQ.TFrame")
         controls.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         controls.columnconfigure(1, weight=1)
         ttk.Label(controls, text="Dynamic EQ", style="EQHeading.TLabel").grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 5))
+            row=0, column=0, columnspan=2, sticky="w")
+        reset = ttk.Button(controls, text="Reset EQ", command=self.reset_eq)
+        reset.grid(row=0, column=2, columnspan=2, sticky="e")
+        self.editor_controls.append(reset)
         style = ttk.Style(shell)
-        for row, (title, maximum, value, display, accent, track) in enumerate([
-            ("Ducking Amount", 100, self.influence, "{:.0f}%", ACCENT, "#28504e"),
-            ("Lookahead", MAX_TIMING_MS, self.attack, "{:.0f} ms", BLUE, "#2c4963"),
-            ("Release", MAX_TIMING_MS, self.smoothness, "{:.0f} ms", LAVENDER, "#45385c"),
+        for index, (title, hint, value, unit, accent, track) in enumerate([
+            ("Ducking amount", "How strongly music dips during speech", self.influence, "%", ACCENT, "#255048"),
+            ("Lookahead", "Start dipping before speech begins", self.attack, "ms", BLUE, "#29455e"),
+            ("Release", "Time to recover after speech ends", self.smoothness, "ms", LAVENDER, "#403354"),
         ], 1):
+            row = 2 * index - 1
+            controls.rowconfigure(row, weight=1)
+            maximum = 100 if unit == "%" else MAX_TIMING_MS
             slider_style = f"EQ{row}.Horizontal.TScale"
-            value_style = f"EQValue{row}.TLabel"
-            style.configure(slider_style, background=accent, troughcolor=track, sliderlength=24,
-                            arrowsize=24, gripcount=0, bordercolor=BORDER,
-                            lightcolor=accent, darkcolor=BG)
+            entry_style = f"EQ{row}.TEntry"
+            style.configure(slider_style, background=accent, troughcolor=track, sliderlength=15,
+                            arrowsize=16, gripcount=0, bordercolor=track,
+                            lightcolor=accent, darkcolor=accent)
             style.map(slider_style, background=[("disabled", BORDER), ("active", TEXT)],
-                      lightcolor=[("disabled", BORDER), ("active", TEXT)],
                       bordercolor=[("focus", TEXT)])
-            style.configure(value_style, foreground=accent, background=PANEL,
-                            font=("TkFixedFont", 12, "bold"))
-            label = tk.StringVar(value=display.format(value.get()))
-            ttk.Label(controls, text=title, style="EQ.TLabel").grid(row=row, column=0, sticky="w")
-            slider = ttk.Scale(controls, from_=0, to=maximum, variable=value, length=185,
-                               style=slider_style,
-                               command=lambda number, label=label, display=display:
-                               self.settings_changed(number, label, display))
-            slider.grid(row=row, column=1, padx=(12, 8), pady=6, sticky="ew")
+            style.configure(entry_style, foreground=accent)
+            ttk.Label(controls, text=title, style="Inspector.TLabel").grid(row=row, column=0, sticky="w")
+            slider = ttk.Scale(controls, from_=0, to=maximum, variable=value, length=100,
+                               style=slider_style, command=self.settings_changed)
+            slider.grid(row=row, column=1, padx=(12, 10), sticky="ew")
             self.editor_controls.append(slider)
-            ttk.Label(controls, textvariable=label, width=8, style=value_style, anchor="e").grid(
-                row=row, column=2)
-        ttk.Label(controls, text="Drag volume line · Option/Alt-click to add a point",
-                  style="InspectorMuted.TLabel").grid(
-            row=4, column=0, columnspan=3, sticky="w", pady=(4, 2))
+            entry = self.eq_entry(controls, value, maximum, entry_style)
+            entry.grid(row=row, column=2)
+            ttk.Label(controls, text=unit, width=3, style="InspectorMuted.TLabel").grid(
+                row=row, column=3, padx=(4, 0))
+            ttk.Label(controls, text=hint, style="InspectorMuted.TLabel").grid(
+                row=row + 1, column=0, columnspan=4, sticky="w")
 
         audition = ttk.Frame(lower)
         audition.grid(row=0, column=1, sticky="nsew")
@@ -330,7 +350,7 @@ class MusicDucking:
         audition.rowconfigure(2, weight=1)
         toolbar = ttk.Frame(audition)
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 3))
-        ttk.Label(toolbar, text="Preview EQ", style="Heading.TLabel").pack(side="left", padx=(0, 9))
+        ttk.Label(toolbar, text="Preview", style="Heading.TLabel").pack(side="left", padx=(0, 9))
         for mode in ("Original", "Ducked"):
             choice = ttk.Radiobutton(toolbar, text=mode, value=mode, variable=self.mode,
                                      style="Mode.TRadiobutton",
@@ -344,7 +364,7 @@ class MusicDucking:
         monitor = ttk.Frame(audition)
         monitor.grid(row=1, column=0, sticky="ew", pady=(0, 5))
         monitor.columnconfigure(1, weight=1)
-        ttk.Label(monitor, text="Playback volume").grid(row=0, column=0, sticky="w")
+        ttk.Label(monitor, text="Volume").grid(row=0, column=0, sticky="w")
         volume = ttk.Scale(monitor, from_=0, to=100, variable=self.playback_volume,
                            style="Playback.Horizontal.TScale", command=self.change_playback_volume)
         volume.grid(row=0, column=1, sticky="ew", padx=(10, 8))
@@ -352,7 +372,6 @@ class MusicDucking:
                   style="Time.TLabel").grid(row=0, column=2)
         self.channel_controls = ttk.Frame(monitor)
         self.channel_controls.grid(row=0, column=3, padx=(12, 0))
-        ttk.Label(self.channel_controls, text="Channel").pack(side="left", padx=(0, 5))
         for channel, label in ((-1, "Both"), (0, "Left"), (1, "Right")):
             choice = ttk.Radiobutton(self.channel_controls, text=label, value=channel,
                                      variable=self.channel_mode, style="Mode.TRadiobutton",
@@ -360,7 +379,7 @@ class MusicDucking:
             choice.pack(side="left", padx=(0, 2))
 
         self.visualizer = CutVisualizer(audition)
-        self.visualizer.configure(height=150, width=440)
+        self.visualizer.configure(height=164, width=340)
         self.visualizer.grid(row=2, column=0, sticky="nsew")
 
     @property
@@ -399,6 +418,8 @@ class MusicDucking:
 
     def update_project_title(self):
         name = self.project_path.name if self.project_path else "Untitled Project"
+        short = name if len(name) <= 23 else name[:20] + "…"
+        self.project_label.configure(text=short + ("  • Edited" if self.project_dirty else ""))
         self.root.title(f"{name}{' •' if self.project_dirty else ''} — {APP_NAME}")
 
     def mark_project_dirty(self):
@@ -525,6 +546,52 @@ class MusicDucking:
         self.timeline.canvas.focus_set()
         return "break"
 
+    def clip_shortcut(self, action):
+        if self.focus_is_text():
+            return
+        self.clip_action(action)
+        return "break"
+
+    def clip_action(self, action, position=None):
+        if self.task or self.timeline.drag or self.timeline.scrub_origin is not None:
+            return
+        clip = self.clipboard if action == "paste" else self.selected
+        if clip is None:
+            self.status.set("Copy or cut a clip first." if action == "paste" else "Select a clip first.")
+            return
+        if action in ("copy", "cut"):
+            self.clipboard = clip
+            if action == "cut":
+                self.remove()
+            self.status.set("Clip copied. Paste at the playhead." if action == "copy" else
+                            "Clip cut. Paste at the playhead.")
+            return
+
+        if position is None:
+            position = self.current_position()
+        if action == "split":
+            if not clip.start < position < clip.end:
+                self.status.set("Move the playhead inside the selected clip, or right-click and choose Split Here.")
+                return
+            left, added = split_clip(clip, position, self.next_key + 1)
+            index = self.clips.index(clip)
+            clips = self.clips[:index] + (left, added) + self.clips[index + 1:]
+            message = f"Split at {clock(position)}. The right clip is selected."
+        else:
+            if action == "duplicate":
+                position = clip.end
+            added = replace(clip, key=self.next_key + 1, start=position)
+            clips = self.clips + (added,)
+            verb = "Duplicated" if action == "duplicate" else "Pasted"
+            message = f"{verb} at {clock(position)}. Drag the selected clip to move it."
+
+        self.next_key = added.key
+        self.commit(clips, added.key)
+        self.set_position(position)
+        self.timeline.reveal_clip(added)
+        self.timeline.canvas.focus_set()
+        self.status.set(message)
+
     def remove(self):
         if self.selected and not self.task:
             self.commit(tuple(clip for clip in self.clips if clip.key != self.active), None)
@@ -544,7 +611,7 @@ class MusicDucking:
         self.clips = clips
         if dirty:
             self.mark_project_dirty()
-        self.invalidate("Press Play to hear the updated timeline." if clips else
+        self.invalidate("Drag the volume line to adjust levels. Double-click it to add a point." if clips else
                         "Add dialogue or music to get started.")
         self.select_clip(active)
         self.set_position(min(self.position, self.duration))
@@ -595,15 +662,56 @@ class MusicDucking:
         else:
             self.status.set("Beat guides and beat snapping are off.")
 
-    def settings_changed(self, number, label, display):
-        label.set(display.format(float(number)))
+    def eq_entry(self, parent, value, maximum, style):
+        number = tk.StringVar()
+        entry = ttk.Entry(parent, textvariable=number, width=5, justify="right", style=style)
+
+        def sync(*_):
+            number.set(str(round(value.get())))
+
+        def commit(event):
+            try:
+                amount = int(number.get())
+                if not 0 <= amount <= maximum:
+                    raise ValueError
+            except ValueError:
+                self.status.set(f"Enter a whole number from 0 to {maximum}. Previous value restored.")
+            else:
+                if not self.task and amount != round(value.get()):
+                    value.set(amount)
+                    self.settings_changed()
+            sync()
+            if event.keysym == "Return":
+                self.timeline.canvas.focus_set()
+
+        value.trace_add("write", sync)
+        sync()
+        # Commit before the window-level project shortcuts read these settings.
+        modifier = "Command" if self.timeline.aqua else "Control"
+        for key in ("s", "o"):
+            entry.bind(f"<{modifier}-{key}>", commit)
+        entry.bind("<Return>", commit)
+        entry.bind("<FocusOut>", commit)
+        entry.bind("<Escape>", lambda _: (sync(), self.timeline.canvas.focus_set()))
+        self.editor_controls.append(entry)
+        return entry
+
+    def reset_eq(self):
+        defaults = Settings()
+        if self.request()[1] != defaults:
+            self.influence.set(defaults.influence * 100)
+            self.attack.set(defaults.attack_ms)
+            self.smoothness.set(defaults.release_ms)
+            self.settings_changed()
+
+    def settings_changed(self, _number=None):
         self.mark_project_dirty()
         if self.clips:
             self.stop_player()
             self.invalidate("Press Play to hear the updated EQ.")
 
     def invalidate(self, status):
-        self.preview_request = self.preview_trace = None
+        self.preview_request = self.preview_trace = self.preview_versions = None
         self.visualizer.set_trace(None)
         self.status.set(status)
 
@@ -690,8 +798,9 @@ class MusicDucking:
         self.visualizer.set_trace(None, "Preparing the timeline preview…")
 
         def prepare(progress):
+            versions = source_versions(request[0])
             tracks, trace = prepare_timeline_preview(*request, Path(self.work.name), progress)
-            return request, tracks, trace
+            return request, tracks, trace, versions
 
         self.start_task("preview", prepare)
 
@@ -807,8 +916,12 @@ class MusicDucking:
         if destination:
             output = Path(destination)
             overwrite = output.exists()
+            preview = None
+            if lane == "Music" and (clips, settings) == self.preview_request:
+                # The solo ducked stem is full quality and has no monitor effects.
+                preview = self.tracks["Ducked", False], self.preview_versions
             self.start_task("export", lambda progress: export_timeline(
-                clips, lane, output, settings, overwrite=overwrite, progress=progress
+                clips, lane, output, settings, overwrite=overwrite, progress=progress, preview=preview
             ))
 
     def start_task(self, name, action):
@@ -870,6 +983,7 @@ class MusicDucking:
                 self.mode.set(editor["mode"])
                 self.channel_mode.set(editor["channel"])
                 self.hear_dialogue.set(editor["hear_dialogue"])
+                self.clipboard = None
                 self.undo_stack.clear()
                 self.redo_stack.clear()
                 active = editor.get("active")
@@ -886,7 +1000,7 @@ class MusicDucking:
                 self.status.set(f"Project loaded · {self.project_path.name}")
                 self.update_controls()
             elif task == "preview":
-                self.preview_request, self.tracks, self.preview_trace = data
+                self.preview_request, self.tracks, self.preview_trace, self.preview_versions = data
                 self.start_player()
             else:
                 self.output = data

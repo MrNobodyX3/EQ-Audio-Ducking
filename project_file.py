@@ -37,6 +37,7 @@ def save_project(path, clips, settings, *, snap, beats, zoom, offset,
             "relative": relative, "start": clip.start, "source_in": clip.source_in,
             "source_out": clip.source_out, "gain": clip.gain,
             "fade_in": clip.fade_in, "fade_out": clip.fade_out,
+            "in_skip": clip.in_skip, "out_skip": clip.out_skip,
             "in_curve": clip.in_curve, "out_curve": clip.out_curve,
             "points": [list(point) for point in clip.points],
         })
@@ -90,10 +91,13 @@ def load_project(path, progress=lambda _stage, _fraction: None):
                 start=int(item["start"]), source_in=int(item["source_in"]),
                 source_out=int(item["source_out"]), gain=float(item["gain"]),
                 fade_in=int(item["fade_in"]), fade_out=int(item["fade_out"]),
+                in_skip=item.get("in_skip"), out_skip=item.get("out_skip"),
                 in_curve=item["in_curve"], out_curve=item["out_curve"],
                 points=tuple((int(time), float(level)) for time, level in item["points"]),
             )
-            if (clip.key < 1 or clip.start < 0 or not 0 <= clip.gain <= 1
+            if (any(skip is not None and (not isinstance(skip, int) or not 0 <= skip <= length)
+                    for skip, length in ((clip.in_skip, clip.fade_in), (clip.out_skip, clip.fade_out)))
+                    or clip.key < 1 or clip.start < 0 or not 0 <= clip.gain <= 1
                     or not 0 <= clip.source_in < clip.source_out <= clip.asset.duration):
                 raise ValueError(f"Invalid timing or level for {source.name}.")
             if clip.in_curve not in ("linear", "smooth", "fast", "slow") or clip.out_curve not in (
